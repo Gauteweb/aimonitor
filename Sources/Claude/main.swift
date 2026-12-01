@@ -174,17 +174,28 @@ struct CodeSession {
     let folder: String
     let started: Date?
     let bytes: UInt64?
+    /// Run by the Claude desktop app, not started in a terminal.
+    let desktop: Bool
 }
 
+/// Arguments that mark a `claude` process as a helper rather than a session: the
+/// Chrome extension's native host, the background daemon, its pty hosts and the
+/// spare process it keeps warm for the next session.
+private let helperFlags: Set<String> = ["--chrome-native-host", "--bg-pty-host", "--bg-spare"]
+
 /// Running Claude Code sessions, oldest first. Helper processes that are not a
-/// session, such as the Chrome extension's native host, are left out.
+/// session are left out.
 func claudeCodeSessions() -> [CodeSession] {
     runningProcesses()
         .filter { $0.name == "claude" || $0.path.contains("/claude/versions/") }
-        .filter { !$0.arguments().contains("--chrome-native-host") }
+        .filter { p in
+            let args = p.arguments().dropFirst()
+            return args.first != "daemon" && helperFlags.isDisjoint(with: args)
+        }
         .compactMap { p in
             guard let folder = p.workingDirectory() else { return nil }
-            return CodeSession(folder: folder, started: p.startTime(), bytes: p.memoryFootprint())
+            return CodeSession(folder: folder, started: p.startTime(), bytes: p.memoryFootprint(),
+                               desktop: p.path.contains("/Application Support/Claude/claude-code/"))
         }
         .sorted { ($0.started ?? .distantPast) < ($1.started ?? .distantPast) }
 }
@@ -492,7 +503,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         otherMonitorItem.title = "   AI Monitor for Claude: " + f.string(fromByteCount: Int64(usage[.monitor].bytes))
     }
 
-    /// Lists each running Claude Code session with its project folder, running time and memory.
+    /// Lists the running Claude Code sessions with their project folder, running time and
+    /// memory. Sessions in the same folder from the same place (terminal or the Claude
+    /// desktop app) share one line with the count after the name, the running time of the
+    /// oldest and their memory added up.
     private func updateSessions() {
         let sessions = claudeCodeSessions()
         sessionsHeaderItem.title = tr("Claude Code-økter", "Claude Code sessions") + ": \(sessions.count)"
@@ -502,16 +516,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         f.countStyle = .memory
         let relative = RelativeDateTimeFormatter()
         relative.locale = appLocale
-        // One git call per folder, even if several sessions run in the same project.
+        // Sessions are oldest first, so each group keeps the place of its oldest session.
+        var groups: [[CodeSession]] = []
+        for s in sessions {
+            if let i = groups.firstIndex(where: { $0[0].folder == s.folder && $0[0].desktop == s.desktop }) {
+                groups[i].append(s)
+            } else {
+                groups.append([s])
+            }
+        }
+        // One git call per folder, even if sessions in the same project are in two groups.
         var commits: [String: GitCommit?] = [:]
         for s in sessions where !commits.keys.contains(s.folder) {
             commits.updateValue(lastCommit(in: s.folder), forKey: s.folder)
         }
         var index = menu.index(of: sessionsHeaderItem) + 1
-        for s in sessions {
-            var parts = [projectName(s.folder)]
-            if let started = s.started { parts.append(runningTime(since: started)) }
-            if let bytes = s.bytes { parts.append(f.string(fromByteCount: Int64(bytes))) }
+        for group in groups {
+            let s = group[0]
+            var name = projectName(s.folder) + (s.desktop ? " (Claude Desktop)" : "")
+            if group.count > 1 { name += " (\(group.count))" }
+            var parts = [name]
+            if let started = group.compactMap(\.started).min() { parts.append(runningTime(since: started)) }
+            let sizes = group.compactMap(\.bytes)
+            if !sizes.isEmpty { parts.append(f.string(fromByteCount: Int64(sizes.reduce(0, +)))) }
             var titles = ["   " + parts.joined(separator: " · ")]
             if let commit = commits[s.folder] ?? nil {
                 var subject = commit.subject
