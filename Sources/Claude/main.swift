@@ -176,6 +176,106 @@ struct CodeSession {
     let bytes: UInt64?
     /// Run by the Claude desktop app, not started in a terminal.
     let desktop: Bool
+    /// How full the conversation's context window is, as of the latest reply.
+    let context: ContextFill?
+}
+
+struct ContextFill {
+    let tokens: Int
+    let window: Int
+    var percent: Double { Double(tokens) / Double(window) * 100 }
+}
+
+/// What Claude Code records about a running session in ~/.claude/sessions/<pid>.json.
+struct SessionRecord {
+    let sessionId: String
+    let cwd: String?
+    let entrypoint: String?
+}
+
+func sessionRecord(pid: pid_t) -> SessionRecord? {
+    let url = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".claude/sessions/\(pid).json")
+    guard let data = try? Data(contentsOf: url),
+          let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let id = obj["sessionId"] as? String, !id.isEmpty, !id.contains("/") else { return nil }
+    return SessionRecord(sessionId: id, cwd: obj["cwd"] as? String, entrypoint: obj["entrypoint"] as? String)
+}
+
+/// The largest input each model takes, from the model list Claude Code keeps in
+/// ~/.claude/cache/model-catalog.
+func modelContextWindows() -> [String: Int] {
+    let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/cache/model-catalog")
+    var windows: [String: Int] = [:]
+    let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+    for file in files where file.pathExtension == "json" {
+        guard let data = try? Data(contentsOf: file),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let catalog = obj["catalog"] as? [String: Any],
+              let config = catalog["config"] as? [String: Any],
+              let models = config["models"] as? [[String: Any]] else { continue }
+        for m in models {
+            guard let id = m["id"] as? String,
+                  let runtime = m["runtime"] as? [String: Any],
+                  let max = runtime["max_input_tokens"] as? Int else { continue }
+            windows[id] = max
+        }
+    }
+    return windows
+}
+
+/// The transcript of a session: ~/.claude/projects/<folder with each character other
+/// than a letter or digit replaced by "-">/<session id>.jsonl. If the folder isn't
+/// there under that name, the other project folders are searched.
+func transcriptURL(sessionId: String, cwd: String) -> URL? {
+    let fm = FileManager.default
+    let projects = fm.homeDirectoryForCurrentUser.appendingPathComponent(".claude/projects")
+    let encoded = String(cwd.map { $0.isASCII && ($0.isLetter || $0.isNumber) ? $0 : "-" })
+    let direct = projects.appendingPathComponent(encoded).appendingPathComponent(sessionId + ".jsonl")
+    if fm.fileExists(atPath: direct.path) { return direct }
+    let dirs = (try? fm.contentsOfDirectory(at: projects, includingPropertiesForKeys: nil)) ?? []
+    for dir in dirs {
+        let url = dir.appendingPathComponent(sessionId + ".jsonl")
+        if fm.fileExists(atPath: url.path) { return url }
+    }
+    return nil
+}
+
+/// How full the context is after the latest reply in the main conversation (not a
+/// subagent's): the input it was given, cached or not. Nil when the conversation has
+/// been compacted since, or has had no reply yet.
+func contextFill(transcript: URL, windows: [String: Int]) -> ContextFill? {
+    guard let handle = try? FileHandle(forReadingFrom: transcript) else { return nil }
+    defer { try? handle.close() }
+    guard let size = try? handle.seekToEnd() else { return nil }
+    // Read from the end in growing chunks until a reply turns up, since some lines
+    // (tool results, request records) can be large.
+    var chunk: UInt64 = 512 * 1024
+    while true {
+        let start = size > chunk ? size - chunk : 0
+        guard (try? handle.seek(toOffset: start)) != nil,
+              let data = try? handle.readToEnd() else { return nil }
+        var lines = data.split(separator: UInt8(ascii: "\n"))
+        if start > 0, !lines.isEmpty { lines.removeFirst() } // most likely cut off
+        for line in lines.reversed() {
+            guard let obj = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any] else { continue }
+            let type = obj["type"] as? String
+            if type == "system", obj["subtype"] as? String == "compact_boundary" { return nil }
+            guard type == "assistant", obj["isSidechain"] as? Bool != true,
+                  let message = obj["message"] as? [String: Any],
+                  let usage = message["usage"] as? [String: Any] else { continue }
+            let tokens = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"]
+                .compactMap { usage[$0] as? Int }.reduce(0, +)
+            guard tokens > 0 else { continue }
+            let model = (message["model"] as? String) ?? ""
+            let base = model.replacingOccurrences(of: "[1m]", with: "")
+            var window = windows[model] ?? windows[base] ?? (model.hasSuffix("[1m]") ? 1_000_000 : 200_000)
+            if tokens > window { window = 1_000_000 }
+            return ContextFill(tokens: tokens, window: window)
+        }
+        if start == 0 || chunk >= 32 * 1024 * 1024 { return nil }
+        chunk *= 4
+    }
 }
 
 /// Arguments that mark a `claude` process as a helper rather than a session: the
@@ -186,7 +286,8 @@ private let helperFlags: Set<String> = ["--chrome-native-host", "--bg-pty-host",
 /// Running Claude Code sessions, oldest first. Helper processes that are not a
 /// session are left out.
 func claudeCodeSessions() -> [CodeSession] {
-    runningProcesses()
+    let windows = modelContextWindows()
+    return runningProcesses()
         .filter { $0.name == "claude" || $0.path.contains("/claude/versions/") }
         .filter { p in
             let args = p.arguments().dropFirst()
@@ -194,8 +295,16 @@ func claudeCodeSessions() -> [CodeSession] {
         }
         .compactMap { p in
             guard let folder = p.workingDirectory() else { return nil }
+            let record = sessionRecord(pid: p.pid)
+            let context = record.flatMap { r in
+                transcriptURL(sessionId: r.sessionId, cwd: r.cwd ?? folder)
+                    .flatMap { contextFill(transcript: $0, windows: windows) }
+            }
+            // The desktop app runs its own copy of Claude Code, in claude-code/ or claude-code-fixed/.
+            let desktop = record?.entrypoint == "claude-desktop"
+                || p.path.contains("/Application Support/Claude/claude-code")
             return CodeSession(folder: folder, started: p.startTime(), bytes: p.memoryFootprint(),
-                               desktop: p.path.contains("/Application Support/Claude/claude-code/"))
+                               desktop: desktop, context: context)
         }
         .sorted { ($0.started ?? .distantPast) < ($1.started ?? .distantPast) }
 }
@@ -539,6 +648,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let started = group.compactMap(\.started).min() { parts.append(runningTime(since: started)) }
             let sizes = group.compactMap(\.bytes)
             if !sizes.isEmpty { parts.append(f.string(fromByteCount: Int64(sizes.reduce(0, +)))) }
+            // One figure per session, since context isn't shared between them.
+            let fills = group.map { $0.context.map { pct($0.percent) } ?? "–" }
+            if group.contains(where: { $0.context != nil }) {
+                parts.append(tr("kontekst", "context") + " " + fills.joined(separator: " / "))
+            }
             var titles = ["   " + parts.joined(separator: " · ")]
             if let commit = commits[s.folder] ?? nil {
                 var subject = commit.subject
