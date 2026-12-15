@@ -13,7 +13,7 @@ cd "$(dirname "$0")"
 # AI Monitor for Claude. The release workflow checks this against the tag.
 VERSION="1.2.7"
 # AI Monitor for Mistral Vibe
-VIBE_VERSION="1.2"
+VIBE_VERSION="1.2.1"
 
 KIND="claude"
 BUILD_ONLY=false
