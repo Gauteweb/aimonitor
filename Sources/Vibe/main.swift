@@ -449,11 +449,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let otherHeaderItem = NSMenuItem(title: tr("Andre relevante prosesser", "Other relevant processes"), action: nil, keyEquivalent: "")
     private let otherVSCodeItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let otherMonitorItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-    private let cpuItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-    private let cpuGraphItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-    private let cpuGraph = CPUGraphView(width: 300)
-    private var cpuHistory = CPUHistory<ProcessKind>(groups: [.vibe, .vscode])
-    private var cpuTimer: Timer?
+    private let graphsHeaderItem = NSMenuItem(title: tr("CPU og minne (siste 5 min)", "CPU and memory (last 5 min)"), action: nil, keyEquivalent: "")
+    private let graphsItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let cpuGraph = UsageGraphView(title: "CPU", unit: .percent)
+    private let memoryGraph = UsageGraphView(title: tr("Minne", "Memory"), unit: .bytes)
+    private var history = UsageHistory<ProcessKind>(groups: [.vibe, .vscode])
+    private var samplingTimer: Timer?
     private var isMenuOpen = false
     private let statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let nextItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
@@ -491,7 +492,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         for item in [planItem, vibeItem, vibeAmountItem, apiItem, apiAmountItem, resetItem, requestsItem, memoryItem,
-                     otherHeaderItem, otherVSCodeItem, otherMonitorItem, cpuItem, statusLine, nextItem] {
+                     otherHeaderItem, otherVSCodeItem, otherMonitorItem, graphsHeaderItem, statusLine, nextItem] {
             item.isEnabled = false
         }
         menu.addItem(headerMenuItem(appName: "AI Monitor for Mistral Vibe"))
@@ -517,10 +518,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(otherVSCodeItem)
         menu.addItem(otherMonitorItem)
         menu.addItem(.separator())
-        menu.addItem(cpuItem)
-        cpuGraphItem.view = cpuGraph
-        cpuGraphItem.isEnabled = false
-        menu.addItem(cpuGraphItem)
+        menu.addItem(graphsHeaderItem)
+        graphsItem.view = UsageGraphPairView(width: 300, rows: 2, left: cpuGraph, right: memoryGraph)
+        graphsItem.isEnabled = false
+        menu.addItem(graphsItem)
         menu.addItem(.separator())
         menu.addItem(statusLine)
         menu.addItem(nextItem)
@@ -552,7 +553,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         render()
         refresh()
-        startCPUSampling()
+        startUsageSampling()
         updateChecker.start()
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
@@ -582,7 +583,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         isMenuOpen = true
         loginItem.state = launchAtLoginState
-        updateMemory()
+        updateMemory(vibeProcessUsage())
         render()
         refresh()
     }
@@ -618,32 +619,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         loginItem.state = launchAtLoginState
     }
 
-    /// Samples CPU usage continuously, so the graph has history when the menu opens.
-    /// The timer also runs while the menu is open, which keeps the graph live.
-    private func startCPUSampling() {
-        sampleCPU()
-        let timer = Timer(timeInterval: CPUSampling.interval, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.sampleCPU() }
+    /// Samples CPU and memory usage continuously, so the graphs have history when the
+    /// menu opens. The timer also runs while the menu is open, which keeps them live.
+    private func startUsageSampling() {
+        sampleUsage()
+        let timer = Timer(timeInterval: UsageSampling.interval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.sampleUsage() }
         }
         timer.tolerance = 0.2
         RunLoop.main.add(timer, forMode: .common)
-        cpuTimer = timer
+        samplingTimer = timer
     }
 
-    private func sampleCPU() {
-        cpuHistory.add(vibeProcessUsage())
-        let h = cpuHistory
-        cpuGraph.series = [
-            .init(name: "Vibe CLI", values: h[.vibe], color: .systemOrange),
-            .init(name: "VS Code", values: h[.vscode], color: .systemBlue),
-        ]
-        cpuItem.title = tr("CPU-bruk Vibe: ", "Vibe CPU usage: ") + "\(Int((h[.vibe].last ?? 0).rounded()))%"
-            + tr(" (siste 5 min)", " (last 5 min)")
-        if isMenuOpen { applyColors() }
-    }
-
-    private func updateMemory() {
+    private func sampleUsage() {
         let usage = vibeProcessUsage()
+        history.add(usage)
+        let h = history
+        cpuGraph.series = [
+            .init(name: "Vibe CLI", values: h.cpu(.vibe), color: .systemOrange),
+            .init(name: "VS Code", values: h.cpu(.vscode), color: .systemBlue),
+        ]
+        memoryGraph.series = [
+            .init(name: "Vibe CLI", values: h.memory(.vibe), color: .systemOrange),
+            .init(name: "VS Code", values: h.memory(.vscode), color: .systemBlue),
+        ]
+        if isMenuOpen {
+            updateMemory(usage)
+            applyColors()
+        }
+    }
+
+    private func updateMemory(_ usage: ProcessUsage<ProcessKind>) {
         let f = ByteCountFormatter()
         f.countStyle = .memory
         func procs(_ n: Int) -> String {

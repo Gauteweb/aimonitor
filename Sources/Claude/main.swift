@@ -415,11 +415,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let otherHeaderItem = NSMenuItem(title: tr("Andre relevante prosesser", "Other relevant processes"), action: nil, keyEquivalent: "")
     private let otherVSCodeItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let otherMonitorItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-    private let cpuItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-    private let cpuGraphItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-    private let cpuGraph = CPUGraphView(width: 300)
-    private var cpuHistory = CPUHistory<ProcessKind>(groups: [.desktop, .code, .vscode])
-    private var cpuTimer: Timer?
+    private let graphsHeaderItem = NSMenuItem(title: tr("CPU og minne (siste 5 min)", "CPU and memory (last 5 min)"), action: nil, keyEquivalent: "")
+    private let graphsItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let cpuGraph = UsageGraphView(title: "CPU", unit: .percent)
+    private let memoryGraph = UsageGraphView(title: tr("Minne", "Memory"), unit: .bytes)
+    private var history = UsageHistory<ProcessKind>(groups: [.desktop, .code, .vscode])
+    private var samplingTimer: Timer?
     private var isMenuOpen = false
     private let statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let nextItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
@@ -462,7 +463,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         for item in [planItem, orgItem, sessionItem, sessionResetItem, weeklyItem, weeklyResetItem,
                      memoryItem, memoryDesktopItem, memoryCodeItem, sessionsHeaderItem,
-                     otherHeaderItem, otherVSCodeItem, otherMonitorItem, cpuItem, statusLine, nextItem] {
+                     otherHeaderItem, otherVSCodeItem, otherMonitorItem, graphsHeaderItem, statusLine, nextItem] {
             item.isEnabled = false
         }
         let header = headerMenuItem(appName: "AI Monitor for Claude")
@@ -490,10 +491,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(otherVSCodeItem)
         menu.addItem(otherMonitorItem)
         menu.addItem(.separator())
-        menu.addItem(cpuItem)
-        cpuGraphItem.view = cpuGraph
-        cpuGraphItem.isEnabled = false
-        menu.addItem(cpuGraphItem)
+        menu.addItem(graphsHeaderItem)
+        graphsItem.view = UsageGraphPairView(width: 300, rows: 3, left: cpuGraph, right: memoryGraph)
+        graphsItem.isEnabled = false
+        menu.addItem(graphsItem)
         menu.addItem(.separator())
         menu.addItem(statusLine)
         menu.addItem(nextItem)
@@ -523,7 +524,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         nextAllowedAt = defaults.object(forKey: nextAllowedKey) as? Date ?? .distantPast
         postponeForStartup()
         refresh()
-        startCPUSampling()
+        startUsageSampling()
         updateChecker.start()
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
@@ -535,7 +536,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         isMenuOpen = true
         loginItem.state = launchAtLoginState
         updateStatusLine(error: nil)
-        updateMemory()
+        updateMemory(claudeProcessUsage())
         updateSessions()
         updatePlan()
         refreshOrganization()
@@ -568,34 +569,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// Samples CPU usage continuously, so the graph has history when the menu opens.
-    /// The timer also runs while the menu is open, which keeps the graph live.
-    private func startCPUSampling() {
-        sampleCPU()
-        let timer = Timer(timeInterval: CPUSampling.interval, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.sampleCPU() }
+    /// Samples CPU and memory usage continuously, so the graphs have history when the
+    /// menu opens. The timer also runs while the menu is open, which keeps them live.
+    private func startUsageSampling() {
+        sampleUsage()
+        let timer = Timer(timeInterval: UsageSampling.interval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.sampleUsage() }
         }
         timer.tolerance = 0.2
         RunLoop.main.add(timer, forMode: .common)
-        cpuTimer = timer
+        samplingTimer = timer
     }
 
-    private func sampleCPU() {
-        cpuHistory.add(claudeProcessUsage())
-        let h = cpuHistory
-        cpuGraph.series = [
-            .init(name: tr("Claude-appen", "Claude app"), values: h[.desktop], color: .systemOrange),
-            .init(name: "Claude Code", values: h[.code], color: .systemPurple),
-            .init(name: "VS Code", values: h[.vscode], color: .systemBlue),
-        ]
-        let total = (h[.desktop].last ?? 0) + (h[.code].last ?? 0)
-        cpuItem.title = tr("CPU-bruk Claude: ", "Claude CPU usage: ") + "\(Int(total.rounded()))%"
-            + tr(" (siste 5 min)", " (last 5 min)")
-        if isMenuOpen { applyColors() }
-    }
-
-    private func updateMemory() {
+    private func sampleUsage() {
         let usage = claudeProcessUsage()
+        history.add(usage)
+        let h = history
+        let names = [tr("Claude-appen", "Claude app"), "Claude Code", "VS Code"]
+        let colors: [NSColor] = [.systemOrange, .systemPurple, .systemBlue]
+        let groups: [ProcessKind] = [.desktop, .code, .vscode]
+        cpuGraph.series = groups.indices.map { .init(name: names[$0], values: h.cpu(groups[$0]), color: colors[$0]) }
+        memoryGraph.series = groups.indices.map { .init(name: names[$0], values: h.memory(groups[$0]), color: colors[$0]) }
+        if isMenuOpen {
+            updateMemory(usage)
+            applyColors()
+        }
+    }
+
+    private func updateMemory(_ usage: ProcessUsage<ProcessKind>) {
         let (desktop, code) = (usage[.desktop], usage[.code])
         let f = ByteCountFormatter()
         f.countStyle = .memory

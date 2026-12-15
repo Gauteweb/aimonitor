@@ -46,7 +46,7 @@ Click the icon to open the menu:
 - **Claude memory usage** – total memory used by the Claude desktop app (including its `Claude Helper` processes) and by Claude Code CLI sessions, measured the same way as the *Memory* column in Activity Monitor
 - **Claude Code sessions** – each running Claude Code session, with the project folder it was started in, how long it has been running and its memory use, e.g. `aimonitor · 2 min · 310 MB`. Sessions in the same folder share one line with the count after the name, e.g. `Catastic (3)`, and sessions the Claude desktop app runs are marked `(Claude Desktop)`. Claude Code's background daemon and its helper processes are not counted. Each line also shows how full each session's context window is after its latest reply, e.g. `context 13%`, one figure per session when several share a line. If the folder is a git repository, the line below shows the latest commit message and when it was made
 - **Other relevant processes** – memory used by Visual Studio Code (including its `Code Helper` processes) and by AI Monitor for Claude itself
-- **Claude CPU usage** – a graph of the last 5 minutes for the Claude desktop app, Claude Code and Visual Studio Code, with the current value of each. 100% is one full CPU core, as in Activity Monitor. It is sampled every 2 seconds and keeps updating while the menu is open
+- **CPU and memory** – two graphs side by side of the last 5 minutes for the Claude desktop app, Claude Code and Visual Studio Code, with the current value of each. 100% CPU is one full core, as in Activity Monitor. It is sampled every 2 seconds and keeps updating while the menu is open
 - **Status line** – when the figures were last updated, or what went wrong
 - **Refresh now** (⌘R), **Open claude.ai/settings/usage**, **Launch at login** and **Quit** (⌘Q)
 
@@ -176,7 +176,7 @@ The menu bar shows how much of the **included Vibe Code usage** this month you h
 - **New version available** – a link to a newer release on GitHub, as in the Claude app
 - **Vibe Code (included in plan)** and **API (included in plan)** – percentage and amount, e.g. `$10.07 of $600`, and the day both reset (the first day of each month)
 - **API requests, last 30 days** – a bar chart per day, split by usage type (Vibe Work, Vibe Code, Connectors, Completion, …) with the total for each, like the chart at admin.mistral.ai/organization/usage
-- **Vibe CLI memory usage**, **other relevant processes** and a **CPU graph** for Vibe CLI and Visual Studio Code, as in the Claude app
+- **Vibe CLI memory usage**, **other relevant processes** and **CPU and memory graphs** for Vibe CLI and Visual Studio Code, as in the Claude app
 - **Refresh now**, **Open admin.mistral.ai/subscription**, **Log in to Mistral…**, **Log out of Mistral**, **Launch at login** and **Quit**
 
 > **Unofficial.** Not made by, affiliated with or endorsed by Mistral AI.
@@ -207,7 +207,7 @@ rm -rf ~/Library/WebKit/net.gauteweb.aimonitor.vibe   # the Mistral login
 ```
 Sources/Claude/          AI Monitor for Claude (AppKit, no dependencies)
 Sources/Vibe/            AI Monitor for Mistral Vibe (AppKit and WebKit)
-Sources/Shared/          Code used by both: processes, CPU graph, menu, icon, language
+Sources/Shared/          Code used by both: processes, CPU and memory graphs, menu, icon, language
 build.sh                 Builds, signs, installs and launches an app: ./build.sh [claude|vibe] [--build-only]
 ai-monitor-icon-512.png  App icon (build.sh turns it into AppIcon.icns)
 LICENSE                  MIT license
